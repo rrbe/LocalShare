@@ -9,14 +9,6 @@
     "docs:preview": "vitepress preview website"
   },
   "devDependencies": {
-    "vitepress": "1.6.4"
-  },
-  "pnpm": {
-    "overrides": {
-      "vite": "6.4.4"
-    },
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
+    "vitepress": "2.0.0-alpha.21"
   }
 }
