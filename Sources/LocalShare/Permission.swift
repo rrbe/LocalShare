@@ -5,7 +5,7 @@ import Foundation
 // 分享态的界面（含网页 listing 页）都经 PermSummary 派生「只读 / 可读写」文案，绝不各自硬编码。
 struct Permission: Equatable {
     var read = true   // 锁定常开
-    var add = false   // 访客上传（0.6 起可用，FileServer.uploadEnabled 联动）
+    var add = false   // 访客上传（0.6 起可用，仅单文件夹允许上传）
     var edit = false  // 访客在线编辑（未开放）
     var del = false   // 访客删除（未开放）
     var recvText = false  // 访客可发文本给电脑（收文本 v2）。独立于「内容是否可写」，只追加一枚说明，不改 只读/可读写 判定

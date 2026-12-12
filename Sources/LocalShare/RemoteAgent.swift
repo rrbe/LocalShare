@@ -27,8 +27,7 @@ final class RemoteAgent: NSObject {
     private var webSocket: URLSessionWebSocketTask?
     private var session: URLSession?
     private var localRequests: [String: RemoteLocalRequest] = [:]
-    private var acknowledgments: [String: CheckedContinuation<Void, Error>] = [:]
-    private var localRequestLanguages: [String: Lang] = [:]
+    private var pendingPublications: [String] = []
     private var lang: Lang = .systemDefault
     private let credentialReader: @Sendable (String) throws -> String?
 
@@ -39,7 +38,11 @@ final class RemoteAgent: NSObject {
 
     private(set) var status: Status = .disconnected
     private(set) var lastError: String?
-    private(set) var shareBaseURL: String?
+    private(set) var shareBaseURL: String? {
+        didSet {
+            if oldValue != shareBaseURL { onShareURLChange?(shareBaseURL) }
+        }
+    }
     var onStateChange: ((Status, String?) -> Void)?
     var onShareURLChange: ((String?) -> Void)?
 
@@ -133,8 +136,6 @@ final class RemoteAgent: NSObject {
         heartbeatTask?.cancel()
         heartbeatTask = nil
         closeSocket()
-        shareBaseURL = nil
-        onShareURLChange?(nil)
         setStatus(.disconnected, error: nil)
     }
 
@@ -153,10 +154,24 @@ final class RemoteAgent: NSObject {
         localBaseURL = baseURL
         localToken = token
         guard status == .connected, changed else { return }
-        shareBaseURL = nil
-        onShareURLChange?(nil)
         cancelLocalRequests()
-        send(RemoteWireMessage(type: "share.start", protocolVersion: RemoteWireMessage.version, shareID: token, deviceName: nil, textInbox: receivingText))
+        publishShare()
+    }
+
+    private func publishShare() {
+        shareBaseURL = nil
+        pendingPublications.append(localToken)
+        send(RemoteWireMessage(type: "share.start", protocolVersion: RemoteWireMessage.version,
+                               shareID: localToken, textInbox: receivingText))
+    }
+
+    private func shareReady(_ message: RemoteWireMessage) {
+        // 早期 v2 中继按 share.start 顺序回复，回执只带 URL。新版直接回传 share_id。
+        guard let id = message.shareID ?? pendingPublications.first,
+              let index = pendingPublications.firstIndex(of: id) else { return }
+        pendingPublications.removeSubrange(...index)
+        guard id == localToken else { return }
+        shareBaseURL = message.shareURL
     }
 
     func updateReceivingText(_ enabled: Bool) {
@@ -252,10 +267,8 @@ final class RemoteAgent: NSObject {
                 connectionEnded(RemoteDisplayError(message: L.remoteProtocolMismatch(lang)))
                 return
             }
-            if let url = shareBaseURL { onShareURLChange?(url) }
         case "share.ready":
-            shareBaseURL = message.shareURL
-            onShareURLChange?(message.shareURL)
+            shareReady(message)
         case "connection.replaced":
             shouldConnect = false
             connectionEnded(RemoteDisplayError(message: L.remoteConnectionReplaced(lang)))
@@ -267,7 +280,7 @@ final class RemoteAgent: NSObject {
         case "request.cancel":
             if let id = message.requestID { cancelLocalRequest(id) }
         case "response.ack":
-            if let id = message.requestID { acknowledgments.removeValue(forKey: id)?.resume() }
+            if let id = message.requestID { localRequests[id]?.acknowledge() }
         case "error":
             lastError = L.remoteServerError(lang)
             onStateChange?(status, lastError)
@@ -318,42 +331,34 @@ final class RemoteAgent: NSObject {
         }
         let local = RemoteLocalRequest(id: id, request: request) { [weak self] event in
             guard let self else { throw CancellationError() }
-            try await self.handleLocalEvent(id: id, event: event)
+            try await self.handleLocalEvent(id: id, event: event, lang: requestLang)
         }
         localRequests[id] = local
-        localRequestLanguages[id] = requestLang
         local.start()
     }
 
-    private func handleLocalEvent(id: String, event: RemoteLocalEvent) async throws {
-        guard localRequests[id] != nil else { throw CancellationError() }
+    private func handleLocalEvent(id: String, event: RemoteLocalEvent, lang: Lang) async throws {
+        guard let local = localRequests[id] else { throw CancellationError() }
         switch event {
         case .headers(let status, let headers):
             send(RemoteWireMessage(type: "response.begin", requestID: id, headers: headers, status: status))
         case .data(let data):
-            try await sendDataResponse(id, data: data)
-        case .finished(let error):
-            if let error, (error as NSError).code != NSURLErrorCancelled {
-                let requestLang = localRequestLanguages[id] ?? lang
-                send(RemoteWireMessage(type: "error", requestID: id,
-                                       error: LStr.remoteRequestFailed(error.localizedDescription, requestLang)))
-            } else {
-                send(RemoteWireMessage(type: "response.end", requestID: id))
-            }
-            localRequests.removeValue(forKey: id)?.invalidate()
-            localRequestLanguages.removeValue(forKey: id)
-        }
-    }
-
-    private func sendDataResponse(_ requestID: String, data: Data) async throws {
-        guard let webSocket else { throw CancellationError() }
-        try await withCheckedThrowingContinuation { continuation in
-            acknowledgments[requestID] = continuation
-            webSocket.send(.data(Self.encodeData(requestID, data))) { [weak self] error in
+            guard let webSocket else { throw CancellationError() }
+            webSocket.send(.data(Self.encodeData(id, data))) { [weak self] error in
                 if let error {
                     Task { @MainActor [weak self] in self?.connectionEnded(error, from: webSocket) }
                 }
             }
+            try await local.chunkSent()
+        case .finished(let error):
+            try await local.waitForAcknowledgments()
+            if let error, (error as NSError).code != NSURLErrorCancelled {
+                send(RemoteWireMessage(type: "error", requestID: id,
+                                       error: LStr.remoteRequestFailed(error.localizedDescription, lang)))
+            } else {
+                send(RemoteWireMessage(type: "response.end", requestID: id))
+            }
+            localRequests.removeValue(forKey: id)
         }
     }
 
@@ -367,25 +372,18 @@ final class RemoteAgent: NSObject {
     }
 
     private func cancelLocalRequest(_ id: String) {
-        acknowledgments.removeValue(forKey: id)?.resume(throwing: CancellationError())
         localRequests.removeValue(forKey: id)?.cancel()
-        localRequestLanguages.removeValue(forKey: id)
     }
 
     private func cancelLocalRequests() {
-        for continuation in acknowledgments.values { continuation.resume(throwing: CancellationError()) }
-        acknowledgments.removeAll()
         for request in localRequests.values { request.cancel() }
         localRequests.removeAll()
-        localRequestLanguages.removeAll()
     }
 
     private func connectionEnded(_ error: Error, from task: URLSessionWebSocketTask? = nil) {
         if let task, webSocket !== task { return }
         guard webSocket != nil else { return }
         closeSocket()
-        shareBaseURL = nil
-        onShareURLChange?(nil)
         let message = Self.displayMessage(for: error, lang: lang)
         lastError = message
         guard shouldConnect else {
@@ -409,6 +407,8 @@ final class RemoteAgent: NSObject {
     }
 
     private func closeSocket() {
+        pendingPublications.removeAll()
+        shareBaseURL = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
         cancelLocalRequests()
@@ -481,8 +481,7 @@ extension RemoteAgent: URLSessionWebSocketDelegate {
             self.send(RemoteWireMessage(type: "hello", protocolVersion: RemoteWireMessage.version,
                                         deviceName: Host.current().localizedName ?? "Mac"))
             if self.localBaseURL != nil {
-                self.send(RemoteWireMessage(type: "share.start", protocolVersion: RemoteWireMessage.version,
-                                            shareID: self.localToken, textInbox: self.receivingText))
+                self.publishShare()
             }
             self.heartbeatTask?.cancel()
             self.heartbeatTask = Task { @MainActor [weak self] in

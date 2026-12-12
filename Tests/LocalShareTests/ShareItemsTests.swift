@@ -1,7 +1,7 @@
 import XCTest
 @testable import LocalShare
 
-// 多选虚拟根的 key 分配 FileServer.Share.makeItems 与上传重名兜底 FileServer.availableURL 的单测。
+// 多选虚拟根的 key 分配 Share.makeItems 与上传重名兜底 FileServer.availableURL 的单测。
 // 两者都触磁盘（fileExists），故在临时目录里搭真实文件验：key 取 lastPathComponent、重名 -2/-3、
 // 不存在的项跳过；上传落点重名同款 -2/-3（含无扩展名分支）。
 final class ShareItemsTests: XCTestCase {
@@ -35,7 +35,7 @@ final class ShareItemsTests: XCTestCase {
     func testKeysAndDirFlag() throws {
         let f = try touch("a.txt")
         let d = try mkdir("docs")
-        let items = FileServer.Share.makeItems([f, d])
+        let items = Share.makeItems([f, d])
         XCTAssertEqual(items.map(\.key), ["a.txt", "docs"])
         XCTAssertEqual(items.map(\.isDir), [false, true])
     }
@@ -44,14 +44,14 @@ final class ShareItemsTests: XCTestCase {
         let f1 = try touch("dir1/a.txt")
         let f2 = try touch("dir2/a.txt")
         let f3 = try touch("dir3/a.txt")
-        let items = FileServer.Share.makeItems([f1, f2, f3])
+        let items = Share.makeItems([f1, f2, f3])
         XCTAssertEqual(items.map(\.key), ["a.txt", "a-2.txt", "a-3.txt"])
     }
 
     func testSkipsNonexistent() throws {
         let f = try touch("real.txt")
         let ghost = base.appendingPathComponent("ghost.txt")
-        let items = FileServer.Share.makeItems([f, ghost])
+        let items = Share.makeItems([f, ghost])
         XCTAssertEqual(items.map(\.key), ["real.txt"])
     }
 

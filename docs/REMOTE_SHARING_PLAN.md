@@ -44,11 +44,11 @@ Server 将浏览器请求转换成 `request.begin`。只转发 Accept、Accept-L
 
 控制消息为 JSON：`hello`、`share.start`、`share.ready`、`share.update`、`share.stop`、`request.begin`、`request.cancel`、`response.begin`、`response.ack`、`response.end` 和 `error`。请求体使用 JSON base64，限于 64 KiB 文本；`text_inbox` 表示远程接收权限。
 
-二进制帧为 4 字节大端 request ID 长度、request ID、最多 64 KiB 数据。Mac 每个请求只发送一个等待确认的数据块；Server 写入并刷新 HTTP 响应后返回 `response.ack`。Client 使用 URLSession AsyncBytes 在后台读取，每块确认后再推进，完整结束后发送 `response.end`。
+二进制帧为 4 字节大端 request ID 长度、request ID、最多 64 KiB 数据。Client 使用 URLSession AsyncBytes 在后台读取，每个请求最多有 3 个数据块等待确认，队列为响应头保留一个位置。Server 写入并刷新 HTTP 响应后逐块返回 `response.ack`。收到全部确认后，Client 发送 `response.end`。
 
 每个请求队列最多 4 个消息，WebSocket 消息最多 128 KiB。共享读循环不等待慢请求队列；越界请求取消。HTTP 写入与无数据等待使用 60 秒期限，浏览器取消、分享停止、设备离线或撤销会终止对应本机任务。有效大文件持续传输不受总时长限制。
 
-`share_id` 绑定本机分享代次。旧远程请求即使尚在传输，Client 也拒绝读取新的分享。相同代次重复注册保持 token；文本更新通过原会话处理，接收权限通过 `share.update` 更新。连接任务有取消和代次检查，断开、换配置或忘记服务器后，过期注册结果不能写回凭据或发布内容。
+`share_id` 绑定本机分享代次。Server 在 `share.ready` 中回传该标识，Client 只展示当前分享的地址。早期 v2 Server 的回执省略该字段，Client 在同一连接内按发布顺序匹配。旧远程请求即使尚在传输，Client 也拒绝读取新的分享。相同代次重复注册保持 token；文本更新通过原会话处理，接收权限通过 `share.update` 更新。连接任务有取消和代次检查，断开、换配置或忘记服务器后，过期注册结果不能写回凭据或发布内容。
 
 临时网络故障按 1 秒开始退避，最多 60 秒；断开清空本机任务。凭据失效后停止重试，用户可以忘记当前服务，再注册或配对。
 

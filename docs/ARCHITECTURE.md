@@ -60,7 +60,10 @@ LocalShare/
     ContentView.swift      # Single-window SwiftUI composition: home + secondary pages
     Components.swift       # Ticket-style UI component library; receives Theme explicitly
     Theme.swift            # Color/theme generation for light/dark mode and selectable accent
-    FileServer.swift       # Swifter wrapper: token middleware, traversal guard, directory/file/multi-share, upload, presence
+    ShareSession.swift     # File selection, credentials, text and permissions
+    Share.swift            # Stable virtual paths, file routing and traversal checks
+    FileServer.swift       # Swifter middleware, authentication and HTTP responses
+    ViewerPresence.swift   # Active visitors and background LAN name lookup
     Permission.swift       # Permission model and PermSummary copy derivation
     FileType.swift         # Extension classification, preview types, executable-document defang list
     DirectoryListing.swift # Mobile-friendly directory listing HTML; segment-encoded hrefs, hidden files omitted
@@ -71,7 +74,7 @@ LocalShare/
     RemoteAgent.swift      # Server pairing, Keychain device token, WebSocket relay, reconnect
     NetworkInfo.swift      # getifaddrs -> private IPv4 candidates, Tailscale IP, and .local hostname
     TailscaleInfo.swift    # optional CLI status probe -> Tailscale IPv4 + MagicDNS name
-    ShareAddress.swift     # displayed/authenticated URLs + network scope
+    ShareAddress.swift     # Available display and QR URLs for each network and page
     ShareAddressList.swift # unified LAN, Internet, and detected Tailscale entries + QR selection
     QRCode.swift           # CoreImage QR -> NSImage, plus terminal ANSI output
     Token.swift / Mime.swift   # Random token and extension -> MIME mapping with charset=utf-8 for text
@@ -108,7 +111,9 @@ LocalShare/
 6. **Files**: MIME is inferred by extension, text types get `charset=utf-8`, and `FileHandle` streams in 64 KB chunks. Exception: browser navigation to `.md` / `.json` / `.csv` returns a preview shell at the **same URL as the file**, so relative references resolve through normal serving. curl, `?raw=1`, and `*/*` receive raw file content.
 7. **Remote policy**: authenticated internal requests carry a separate random `X-LocalShare-Relay` marker. Remote requests allow GET/HEAD and, with an independent opt-in, POST `/ls/text` up to 64 KiB. LAN permissions remain unchanged. The Server authenticates Share Tokens and never forwards visitor credentials or internal identity headers.
 
-Single-folder serving extracts steps 4-6 into `serveTree(rootURL:relPath:...)`. **Single-file** shares return only that file. **Multi-share** uses `Share.multiple([Item])`, where `makeItems` uses `lastPathComponent` as key and appends `-2` for collisions. Empty path returns the virtual-root listing; otherwise the first path segment is mapped to a real URL. Unknown keys and subpaths under file items return 404. Each item has an independent traversal root.
+`AppState` and headless mode build a `ShareSession`. The server replaces its snapshot under the request lock. A new selection assigns virtual paths once. Editing text or permissions preserves those paths, the current visitors, access-code attempt counts and cached thumbnails. Rotating credentials resets the session caches.
+
+`Share.route(for:)` maps a decoded path to a file, a directory tree or the virtual listing. Single-file shares serve only that file. For multiple selections, `Share.makeItems` uses each basename as its key and adds suffixes such as `-2` for collisions. Each directory has its own traversal root. Unknown keys and subpaths under file items return 404. Thumbnails and batch downloads require explicit file paths.
 
 ### Web XSS Hardening
 
@@ -126,7 +131,7 @@ Related hardening: token 302 cleanup; uploaded files receive `com.apple.quaranti
 
 ### Online Presence
 
-After auth, requests record `lastSeen` by client IP. A 45-second window counts as "N people browsing". Remote requests carry the Server-derived `request.begin.client_ip` through an internal header; FileServer accepts it only with the process-local relay credential and a valid IP. Browser identity headers are discarded. Shared public addresses are counted once, so this remains an approximate IP count. Remote text receipts and visitor details retain the source IP rather than the loopback proxy address. Device-name reverse lookup runs only for LAN clients, best-effort in the background through `getnameinfo`, with `nameCache` and `nameLookupInFlight` protected by the server lock and cleared on token rotation. `/ls/ping` is a reserved heartbeat path handled before share content; listing pages call it every 15 seconds and it returns only counts, not device names. The GUI polls every 2 seconds through `AppState`, uses a named lead visitor when known, falls back to "N people browsing", hides IPs from the summary, and shows details in a popover.
+After auth, requests record `lastSeen` by client IP. A 45-second window counts as "N people browsing". Remote requests carry the Server-derived `request.begin.client_ip` through an internal header; FileServer accepts it only with the process-local relay credential and a valid IP. Browser identity headers are discarded. Shared public addresses are counted once, so this remains an approximate IP count. Remote text receipts and visitor details retain the source IP rather than the loopback proxy address. Device-name reverse lookup runs only for LAN clients, best-effort in the background through `getnameinfo`, with lookup state held in `ViewerPresence` under the server lock. A result from an earlier session is discarded. `/ls/ping` is a reserved heartbeat path handled before share content; listing pages call it every 15 seconds and it returns only counts, not device names. The GUI polls every 2 seconds and publishes only changed visitor lists. It uses a named lead visitor when known, falls back to "N people browsing", hides IPs from the summary, and shows details in a popover.
 
 ### Headless Interface Binding
 
@@ -136,7 +141,7 @@ The GUI no longer exposes a current-network-only toggle and new installations li
 
 Tailscale access is persisted but defaults off. `NetworkInfo` detects its IPv4 by the documented `100.64.0.0/10` range rather than an interface-name assumption. When an installed Tailscale CLI is available, `TailscaleInfo` runs `status --json --peers=false` off the main actor with a two-second timeout and extracts `Self.DNSName`; failure degrades to the detected IP only. Enabling Tailscale permits tailnet clients through the request gate. Disabling it keeps the all-interface listener but rejects `100.64/10` clients before auth.
 
-The ticket lists LAN, Internet, and detected Tailscale addresses together in `shareAddresses`. Internet sharing never hides local addresses or automatically replaces an existing QR selection. `selectedAddressKind` chooses the QR entry; losing or disabling that entry selects the first available address, preferring LAN. `ShareAddress.url` is the displayed/copied URL and `qrURL` is the authenticated scan URL. The share-level Share Link / Access Code selector appears above the QR code. Its hint/code row reserves the same height in both modes so switching leaves the QR position stable. LAN IP remains visible; the hostname starts collapsed and expands through a centered chevron over a narrow, faded blurred preview at the bottom of the LAN addresses. Access-code mode displays LAN/Tailscale origins paired with the shared short code while QR codes keep the full path and token. Public links retain the relay's own credentials. File and Text Transfer screens reuse the same list; only Text Transfer exposes internet text reception. Internet connection states use a colored dot with hover/accessibility text. The public-address subtitle shows “Using Relay Service | domain”, truncating long domains; a green verification seal appears only for the exact host share.fairydog.net, and a yellow alert reminds users that the relay can read shared content and should be trusted. Undetected Tailscale controls are hidden both in the list and Settings.
+`ShareAddressResolver` lists available LAN, Internet and Tailscale addresses for the current page. When the Mac has no outgoing text, a text link requires receiving permission on the corresponding network. LAN and Tailscale use the local setting. Enabling another network preserves the selected address while it remains available. The app reuses the QR image while the selected authenticated URL stays the same. `selectedAddressKind` chooses the QR entry; losing or disabling that entry selects the first available address, preferring LAN. `ShareAddress.url` is the displayed/copied URL and `qrURL` is the authenticated scan URL. The share-level Share Link / Access Code selector appears above the QR code. Its hint/code row reserves the same height in both modes so switching leaves the QR position stable. LAN IP remains visible; the hostname starts collapsed and expands through a centered chevron over a narrow, faded blurred preview at the bottom of the LAN addresses. Access-code mode displays LAN/Tailscale origins paired with the shared short code while QR codes keep the full path and token. Public links retain the relay's own credentials. File and Text Transfer screens reuse the same list; only Text Transfer exposes internet text reception. Internet connection states use a colored dot with hover/accessibility text. The public-address subtitle shows “Using Relay Service | domain”, truncating long domains; a green verification seal appears only for the exact host share.fairydog.net, and a yellow alert reminds users that the relay can read shared content and should be trusted. Undetected Tailscale controls are hidden both in the list and Settings.
 
 ### Remote Sharing
 
@@ -145,9 +150,9 @@ The default service is `https://share.fairydog.net`. Explicit Connect automatica
 The Server combines the Control Plane and Data Relay on one public port. Browser requests use `/share/<share-token>/...`; the Server sends them over the existing WebSocket to the Client, which calls its local `FileServer` and streams the response back. The Client keeps the existing token and traversal logic as the single source of file-serving truth. Remote files are read-only; optional text reception permits only `POST /ls/text` with a 64 KiB body limit and defaults off. A process-local random credential marks relay requests so LAN upload and text permissions remain independent. Cold launch never publishes automatically. The Internet switch controls the session while Forget Server removes only that server's Keychain credential. Generated media URLs stay inside the share mount; batch downloads use POST and are shown only in LAN mode.
 
 Generated browser pages use relative links because the same `FileServer` HTML is mounted both at LAN `/` and remote
-`/share/<share-token>/`. `share.start` registers a `share_id` generation and every relayed request echoes it; the Client
-rejects stale generations before touching `FileServer`; its request snapshot also keeps already authenticated local requests within their original share.
-Protocol v2 adds text request bodies, `share.update` permissions and per-chunk `response.ack`. RemoteLocalRequest reads AsyncBytes on a background task in 64 KiB chunks, awaiting the relay acknowledgement after each chunk. Go acknowledges after HTTP writes/flushes, enforces write deadlines and keeps bounded queues. Requests have a 60-second idle timeout; cancelling, stopping or revoking interrupts pending writes. Same-session text updates preserve tokens and folder paths; changing selected files rotates the share generation.
+`/share/<share-token>/`. The Server echoes the `share_id` from `share.start` in `share.ready` and each relayed request. The Client accepts only the current publication and checks the ID before forwarding a request to `FileServer`. For earlier v2 servers that omit the ID in `share.ready`, the Client matches replies to pending starts in socket order.
+
+Protocol v2 supports text request bodies, `share.update` permissions and per-chunk `response.ack`. Each `RemoteLocalRequest` reads 64 KiB chunks in the background with up to three chunks awaiting acknowledgement. The four-message queue also has room for the response header. Go acknowledges each chunk after writing and flushing it to HTTP. The Client waits for all acknowledgements before sending `response.end`. Requests have a 60-second idle timeout. Cancelling, stopping or revoking interrupts pending writes.
 
 Public HTTP is rejected; loopback HTTP is for tests. TLS may terminate in the binary or at a same-host proxy with loopback listening and `--behind-proxy`. TLS protects both public links; the trusted relay can read the content. Device revocation closes live sockets and cancels shares/requests on a one-second monitoring interval. Resource limits, state cleanup and deployment details are defined in [the implementation plan](REMOTE_SHARING_PLAN.md).
 
@@ -157,13 +162,13 @@ normalized to `0700`; state and lock files are `0600`.
 
 ### AppState and Lifecycle
 
-- Single source of truth is `sharedItems: [URL]`: empty, single, or multiple. Derived values include `isMultiple`, `isEmpty`, and convenience `sharedURL`.
+- `AppState` owns the current `ShareSession`. Its `sharedItems` exposes the original selection. The ticket and matching history entry receive the top-level directory count from a background task.
 - **Cold launch does not restore sharing**. `init` does not read the last share back into `sharedItems`, and no file service starts automatically. Quietly serving a folder on LAN after opening the app would be unsafe. The last share remains available in Recent Shares (`RecentShare.paths`) for manual restart. Text inbox can auto-start only when explicitly enabled.
 - Closing the window does **not** quit. The process and service continue; `@StateObject` is created once per process, so reactivating the app returns to the previous screen.
-- Remote access is opt-in per session and never restored on cold launch. Files remain read-only; remote text reception has a separate default-off switch. The Server URL/QR replace the LAN primary URL only after share registration. A temporarily disconnected agent retries and re-registers the current share.
+- Remote access is opt-in per session. Remote files are read-only and remote text reception defaults off. The relay address becomes available once the current share is registered. A temporarily disconnected agent retries and re-registers the current share.
 - **Timed stop (GUI)**: Settings → Access defaults to stopping after 1 hour, with Never, 10 minutes, 1/6/24 hours, and a custom hours/minutes duration (1 minute–99 hours 59 minutes). The preference persists; each successful start, file replacement, or timer-setting change starts a fresh countdown. Text edits and network/port rebinding retain the deadline. The timer uses wall time, runs with the window closed, and checks overdue deadlines on wake. Expiry calls `stop()`, stopping file/text/receive service and rotating credentials while retaining the selected content. Headless mode is unchanged.
 - Port preference order is `[8080, 8000, 8888, 9000]`; if all fail, choose a random high port.
-- **Changing a share does not restart the server** when the port is unchanged. The key changes before the content, and request snapshots bind authentication and routing to the same share. In-flight reads and uploads cannot cross into the replacement share.
+- The server keeps listening on the same port across share changes. `ShareSession.replaceFiles` rotates credentials before mapping the new selection. `FileServer.apply` installs the whole snapshot under one lock, so in-flight reads and uploads stay within the authenticated share.
 
 ### Screen Routing
 
@@ -196,7 +201,7 @@ Text Transfer expands "choose content -> scan on phone" from disk files to a tex
 
 - **v1 Mac -> phone**: `AppState.sharedText: String?` reuses almost all read-only serving. Text is another GET-served content type under reserved namespace `/ls/text`, matched before virtual-root keys. It can be shared alone, alongside a folder without changing file paths, or in a multi-share virtual root. Browser navigation returns `TextViewer`; `?raw=1` and curl return `text/plain`. Phone page escapes text, has a large Copy button with `execCommand` fallback because plain HTTP LAN is not a secure context, and auto-links safe http(s) URLs.
 - **v2 phone -> Mac**: independent inbox, no disk storage and no folder-share dependency. LAN gate is `textInboxEnabled`; internet reception uses `remoteTextInboxEnabled` and a published relay session. Both are opt-in and off by default. Enabling it starts the service if needed. `POST /ls/text` receives plain text; listing pages embed the send form. Limits: each message 64 KB, inbox 100 items with oldest eviction. `onReceiveText` hops from socket thread to `MainActor`; feedback stays in-app with no system notification.
-- **Token is session-scoped**: `setSharedText` does **not** rotate the token, otherwise every text update would kick active viewers and break coexisting file-share links. Rotate only on session boundaries: `setShared`, `stop`, `clearShare`, and `stopTextTransfer`. Persistence toggles default off and are separate for shared text versus received text.
+- Tokens are session-scoped. Editing text preserves active viewers and existing file links. Selecting files, clearing the share, changing access mode or stopping service rotates credentials. Shared and received text have separate persistence settings, both off by default.
 
 ### Internationalization
 

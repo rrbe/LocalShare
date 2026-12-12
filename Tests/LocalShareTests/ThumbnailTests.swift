@@ -144,7 +144,7 @@ final class ThumbnailTests: XCTestCase {
         CGImageDestinationAddImage(destination, context.makeImage()!, nil)
         XCTAssertTrue(CGImageDestinationFinalize(destination))
         try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("escape.png"), withDestinationURL: URL(fileURLWithPath: "/etc/hosts"))
-        let server = FileServer(share: .directory(root), token: "first")
+        let server = FileServer(session: ShareSession(files: .directory(root), token: "first"))
         server.listenAddress = "127.0.0.1"
         let port = try server.start(preferredPorts: [UInt16.random(in: 40000...49000)])
         defer { server.stop() }
@@ -170,8 +170,8 @@ final class ThumbnailTests: XCTestCase {
             let (_, denied) = try await request(path)
             XCTAssertEqual(denied.statusCode, 404, path)
         }
-        server.setCredentials(token: "second", accessCode: nil)
-        server.share = .multiple([.init(key: "alias.png", url: image, isDir: false)])
+        let files = Share.multiple([.init(key: "alias.png", url: image, isDir: false)])
+        server.apply(ShareSession(files: files, token: "second"))
         let (_, stale) = try await request("/" + image.lastPathComponent)
         XCTAssertEqual(stale.statusCode, 403)
         let (_, alias) = try await request("/alias.png", token: "second")

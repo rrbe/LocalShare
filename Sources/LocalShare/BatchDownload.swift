@@ -7,7 +7,7 @@ final class BatchDownload {
     private let directory: URL
     let url: URL
 
-    init(paths: [String], share: FileServer.Share) throws {
+    init(paths: [String], share: Share) throws {
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("LocalShare-\(UUID().uuidString)")
         url = directory.appendingPathComponent("LocalShare.zip")
         let fm = FileManager.default

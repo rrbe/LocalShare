@@ -5,7 +5,7 @@ import Foundation
 struct RecentShare: Codable, Identifiable, Equatable {
     let paths: [String]
     let isFile: Bool       // 仅单项有意义
-    let detail: String
+    var detail: String
     let date: Date
     let text: String?      // 文本分享条目的原文；文件条目为 nil
 

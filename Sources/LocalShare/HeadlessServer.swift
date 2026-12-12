@@ -41,15 +41,15 @@ enum HeadlessServer {
         }
 
         let urls = paths.map { URL(fileURLWithPath: $0) }
-        let server = FileServer(share: makeShare(urls, hasText: text != nil), token: token,
-                                remoteRequestToken: env["LS_REMOTE_AUTH"] ?? Token.generate())
-        server.remoteTextInboxEnabled = env["LS_REMOTE_RECV"] == "1"
-        server.accessCode = env["LS_ACCESS_CODE"].flatMap { $0.isEmpty ? nil : $0 }
-        server.tailscaleAccessEnabled = env["LS_TAILSCALE"] == "1"
-        server.uploadEnabled = env["LS_UPLOAD"] == "1"
+        let accessCode = env["LS_ACCESS_CODE"].flatMap { $0.isEmpty ? nil : $0 }
+        var session = ShareSession(files: Share(urls), token: token, accessCode: accessCode)
+        session.sharedText = text
+        session.textInboxEnabled = recvOn
+        session.remoteTextInboxEnabled = env["LS_REMOTE_RECV"] == "1"
+        session.tailscaleAccessEnabled = env["LS_TAILSCALE"] == "1"
+        session.setUploadAllowed(env["LS_UPLOAD"] == "1")
+        let server = FileServer(session: session, remoteRequestToken: env["LS_REMOTE_AUTH"] ?? Token.generate())
         server.listenAddress = env["LS_BIND"]   // nil → 全部接口（默认）
-        server.sharedText = text
-        server.textInboxEnabled = recvOn
         if let logPath = env["LS_RECV_LOG"] {
             server.onReceiveText = { rt in   // socket 线程：把原文追加进日志文件，供冒烟测回读
                 let chunk = Data((rt.text + "\u{1}").utf8)
@@ -62,9 +62,9 @@ enum HeadlessServer {
         }
         do {
             let bound = try server.start(preferredPorts: [port])
-            // 传递文本（发文本 / 只收文本）一律直指 /ls/text（收发合一，口径同 GUI 的 AppState.makeURL）。
+            // 传递文本（发文本 / 只收文本）一律直指 /ls/text（收发合一，与 GUI 共用入口规则）。
             let path: String
-            if urls.isEmpty, text != nil || recvOn || server.remoteTextInboxEnabled { path = "/ls/text" }
+            if urls.isEmpty, text != nil || recvOn || session.remoteTextInboxEnabled { path = "/ls/text" }
             else { path = "/" }
             print("LS_URL http://127.0.0.1:\(bound)\(path)?t=\(token)")
             if remoteOn,
@@ -84,7 +84,7 @@ enum HeadlessServer {
                                   localBaseURL: URL(string: "http://127.0.0.1:\(bound)")!,
                                   localToken: token, deviceName: "Headless Smoke",
                                   lang: Lang.systemDefault, persistCredential: false, localRelayToken: server.remoteRequestToken,
-                                  receivingText: server.remoteTextInboxEnabled, automaticRegistration: env["LS_REMOTE_REGISTER"] == "1")
+                                  receivingText: session.remoteTextInboxEnabled, automaticRegistration: env["LS_REMOTE_REGISTER"] == "1")
                 }
             }
             fflush(stdout)
@@ -102,23 +102,16 @@ enum HeadlessServer {
     // 把 Optional 的展开挪到调用方可绕开。改这里务必用 release 构建重跑 --port/无 --port 冒烟。
     static func runForeground(urls: [URL], preferredPorts: [in_port_t]) {
         let token = Token.generate()
-        let server = FileServer(share: makeShare(urls, hasText: false), token: token)
+        let session = ShareSession(files: Share(urls), token: token)
+        let server = FileServer(session: session)
         do {
             let bound = try server.start(preferredPorts: preferredPorts)
             let ip = NetworkInfo.privateIPv4Interfaces().first?.ip
             if ip == nil {
                 FileHandle.standardError.write(Data((L.hsNoLan(Lang.systemDefault) + "\n").utf8))
             }
-            // 单文件分享直链该文件（口径同 GUI 的 AppState.makeURL）。
-            var path = "/"
-            if urls.count == 1 {
-                var isDir: ObjCBool = false
-                FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &isDir)
-                if !isDir.boolValue,
-                   let enc = urls[0].lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
-                    path = "/\(enc)"
-                }
-            }
+            // 单文件分享直链该文件（与 GUI 共用入口规则）。
+            let path = session.entryPath
             let url = "http://\(ip ?? "127.0.0.1"):\(bound)\(path)?t=\(token)"
             print("LS_URL \(url)")
             // 二维码只在交互终端打印；输出被管道接走时保持纯文本，方便脚本取 URL。
@@ -133,16 +126,5 @@ enum HeadlessServer {
         }
         RunLoop.main.run()
         exit(0)
-    }
-
-    // 路径集合 → 分享形态：单项判文件/文件夹，多项走虚拟根。
-    // 文本经 /ls/text 提供；文件夹路径不随附带文本变化。
-    private static func makeShare(_ urls: [URL], hasText: Bool) -> FileServer.Share {
-        if urls.isEmpty { return .multiple([]) }   // 纯文本 / 只收文本：空虚拟根
-        if urls.count > 1 { return .multiple(FileServer.Share.makeItems(urls)) }
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &isDir)
-        if isDir.boolValue { return .directory(urls[0]) }
-        return hasText ? .multiple(FileServer.Share.makeItems(urls)) : .file(urls[0])
     }
 }

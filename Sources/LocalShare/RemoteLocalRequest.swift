@@ -7,6 +7,10 @@ final class RemoteLocalRequest: NSObject, URLSessionTaskDelegate {
     private let emit: @MainActor (RemoteLocalEvent) async throws -> Void
     private var session: URLSession?
     private var transfer: Task<Void, Never>?
+    // v2 中继的每请求队列可容纳 4 条消息，预留 1 条给响应头。每个请求只有一个读取任务。
+    private static let window = 3
+    private var unacknowledged = 0
+    private var waiting: CheckedContinuation<Void, Error>?
 
     init(id: String, request: URLRequest, emit: @escaping @MainActor (RemoteLocalEvent) async throws -> Void) {
         self.id = id
@@ -46,8 +50,28 @@ final class RemoteLocalRequest: NSObject, URLSessionTaskDelegate {
             }
             session.finishTasksAndInvalidate()
             await self?.finish()
-
         }
+    }
+
+    func chunkSent() async throws {
+        unacknowledged += 1
+        if unacknowledged == Self.window { try await waitForAck() }
+    }
+
+    func waitForAcknowledgments() async throws {
+        while unacknowledged > 0 { try await waitForAck() }
+    }
+
+    private func waitForAck() async throws {
+        try await withCheckedThrowingContinuation { waiting = $0 }
+        try Task.checkCancellation()
+    }
+
+    func acknowledge() {
+        guard unacknowledged > 0 else { return }
+        unacknowledged -= 1
+        waiting?.resume()
+        waiting = nil
     }
 
     private func finish() {
@@ -57,10 +81,10 @@ final class RemoteLocalRequest: NSObject, URLSessionTaskDelegate {
 
     func cancel() {
         transfer?.cancel()
+        waiting?.resume(throwing: CancellationError())
+        waiting = nil
         session?.invalidateAndCancel()
     }
-
-    func invalidate() { session?.finishTasksAndInvalidate() }
 
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
                                 willPerformHTTPRedirection response: HTTPURLResponse,

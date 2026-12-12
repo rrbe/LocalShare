@@ -5,10 +5,11 @@ import Security
 
 final class RemoteSharingTests: XCTestCase {
     @MainActor func testRelaySourceIPsReachPresenceAndTextWithoutTrustingVisitorHeaders() async throws {
-        let fileServer = FileServer(share: .multiple([]), token: "source-test-token")
+        var share = ShareSession(token: "source-test-token")
+        share.textInboxEnabled = true
+        share.remoteTextInboxEnabled = true
+        let fileServer = FileServer(session: share)
         fileServer.listenAddress = "127.0.0.1"
-        fileServer.textInboxEnabled = true
-        fileServer.remoteTextInboxEnabled = true
         let localPort = try fileServer.start(preferredPorts: [in_port_t(Int.random(in: 42000..<43000))])
         defer { fileServer.stop() }
         let localURL = URL(string: "http://127.0.0.1:\(localPort)")!
@@ -35,7 +36,7 @@ final class RemoteSharingTests: XCTestCase {
                 for (index, source) in sources.enumerated() {
                     let request = RemoteWireMessage(type: "request.begin", requestID: "source-\(index)",
                         method: "POST", path: "/ls/text", headers: [RemoteRequestPolicy.clientIPHeader: "203.0.113.250"],
-                        clientIP: source, shareID: fileServer.token, body: Data("remote-\(index)".utf8))
+                        clientIP: source, shareID: share.token, body: Data("remote-\(index)".utf8))
                     socket.writeText(String(decoding: try! JSONEncoder().encode(request), as: UTF8.self))
                 }
             } else if message.type == "response.begin", let id = message.requestID, let status = message.status {
@@ -54,7 +55,7 @@ final class RemoteSharingTests: XCTestCase {
         let agent = RemoteAgent()
         defer { agent.disconnect() }
         agent.connect(serverURL: URL(string: "http://127.0.0.1:\(try relay.port())")!, enrollmentKey: "test",
-                      localBaseURL: localURL, localToken: fileServer.token, deviceName: "Test", lang: .en,
+                      localBaseURL: localURL, localToken: share.token, deviceName: "Test", lang: .en,
                       persistCredential: false, localRelayToken: fileServer.remoteRequestToken, receivingText: true)
         await fulfillment(of: [received, ended], timeout: 4)
         XCTAssertEqual(recorded.statuses, ["source-0": 200, "source-1": 200, "source-2": 200, "source-3": 400, "source-4": 400])
@@ -63,7 +64,7 @@ final class RemoteSharingTests: XCTestCase {
 
         let session = URLSession(configuration: .ephemeral)
         defer { session.invalidateAndCancel() }
-        var request = URLRequest(url: localURL.appendingPathComponent("ls/text").appending(queryItems: [URLQueryItem(name: "t", value: fileServer.token)]))
+        var request = URLRequest(url: localURL.appendingPathComponent("ls/text").appending(queryItems: [URLQueryItem(name: "t", value: share.token)]))
         request.timeoutInterval = 3
         request.httpMethod = "POST"
         request.httpBody = Data("LAN".utf8)
@@ -231,6 +232,82 @@ final class RemoteSharingTests: XCTestCase {
             request.cancel()
             XCTAssertEqual(received, empty ? Data() : body)
         }
+    }
+
+    @MainActor func testOnlyCurrentPublicationCanSetShareURL() async throws {
+        try await checkPublication(echoID: true)
+        try await checkPublication(echoID: false)
+    }
+
+    @MainActor private func checkPublication(echoID: Bool) async throws {
+        let relay = HttpServer()
+        let started = expectation(description: "first publication")
+        let ended = expectation(description: "all publication replies received")
+        relay["/api/v1/enroll"] = { _ in .ok(.text("{\"device_id\":\"test\",\"device_token\":\"test-token\"}")) }
+        relay["/api/v1/agent"] = websocket(text: { socket, raw in
+            guard let message = try? JSONDecoder().decode(RemoteWireMessage.self, from: Data(raw.utf8)),
+                  message.type == "share.start" else { return }
+            if message.shareID == "first" {
+                started.fulfill()
+            } else {
+                for id in echoID ? ["first", "second", "first"] : ["first", "second"] {
+                    let reply = RemoteWireMessage(type: "share.ready", shareURL: "https://share.example.com/share/\(id)/",
+                                                  shareID: echoID ? id : nil)
+                    socket.writeText(String(decoding: try! JSONEncoder().encode(reply), as: UTF8.self))
+                }
+                socket.writeText("{\"type\":\"connection.replaced\"}")
+            }
+        }, connected: { $0.writeText("{\"type\":\"hello\",\"protocol\":2}") })
+        try relay.start(0, forceIPv4: true)
+        defer { relay.stop() }
+        let base = URL(string: "http://127.0.0.1:\(try relay.port())")!
+        let agent = RemoteAgent()
+        defer { agent.disconnect() }
+        var urls: [String] = []
+        agent.onShareURLChange = { if let url = $0 { urls.append(url) } }
+        agent.onStateChange = { status, error in if status == .disconnected, error != nil { ended.fulfill() } }
+        agent.connect(serverURL: base, enrollmentKey: "test", localBaseURL: base, localToken: "first",
+                      deviceName: "Test", lang: .en, persistCredential: false)
+        await fulfillment(of: [started], timeout: 3)
+        agent.updateLocalShare(baseURL: base, token: "second")
+        await fulfillment(of: [ended], timeout: 3)
+        XCTAssertEqual(urls, ["https://share.example.com/share/second/"])
+    }
+
+    @MainActor func testDownloadCanSendThreeChunksBeforeFirstAcknowledgment() async throws {
+        let server = HttpServer()
+        server.listenAddressIPv4 = "127.0.0.1"
+        let ended = expectation(description: "download complete")
+        let body = Data(repeating: 42, count: 3 * 65536 + 1)
+        server["/file"] = { _ in .raw(200, "OK", ["Content-Length": String(body.count)]) { try $0.write(body) } }
+        server["/api/v1/enroll"] = { _ in .ok(.text("{\"device_id\":\"test\",\"device_token\":\"test-token\"}")) }
+        var chunks: [Int] = []
+        server["/api/v1/agent"] = websocket(text: { socket, raw in
+            guard let message = try? JSONDecoder().decode(RemoteWireMessage.self, from: Data(raw.utf8)) else { return }
+            if message.type == "share.start" {
+                let request = RemoteWireMessage(type: "request.begin", requestID: "x", method: "GET", path: "/file",
+                                                clientIP: "1.2.3.4", shareID: message.shareID)
+                socket.writeText(String(decoding: try! JSONEncoder().encode(request), as: UTF8.self))
+            } else if message.type == "response.end" {
+                XCTAssertEqual(chunks, [65536, 65536, 65536, 1])
+                ended.fulfill()
+            }
+        }, binary: { socket, bytes in
+            chunks.append(bytes.count - 5) // 4-byte length and the one-byte request ID.
+            if chunks.count == 3 || chunks.count == 4 {
+                for _ in 0..<(chunks.count == 3 ? 1 : 3) {
+                    socket.writeText(#"{"type":"response.ack","request_id":"x"}"#)
+                }
+            }
+        }, connected: { $0.writeText(#"{"type":"hello","protocol":2}"#) })
+        try server.start(0, forceIPv4: true)
+        defer { server.stop() }
+        let base = URL(string: "http://127.0.0.1:\(try server.port())")!
+        let agent = RemoteAgent()
+        defer { agent.disconnect() }
+        agent.connect(serverURL: base, enrollmentKey: "test", localBaseURL: base, localToken: "demo",
+                      deviceName: "Test", lang: .en, persistCredential: false)
+        await fulfillment(of: [ended], timeout: 4)
     }
 
     @MainActor func testSameSessionUpdatesKeepPublishedURL() async throws {

@@ -744,7 +744,7 @@ func (a *agent) readLoop(ctx context.Context) {
 					}
 				}
 				a.hub.mu.Unlock()
-				_ = a.send(wireMessage{Type: "share.ready", ShareURL: shareURL})
+				_ = a.send(wireMessage{Type: "share.ready", ShareID: message.ShareID, ShareURL: shareURL})
 			}
 		case "share.stop":
 			a.hub.stopShare(a)
@@ -820,7 +820,7 @@ func (a *agent) deliver(requestID string, message relayMessage) {
 		case pending.ch <- message:
 		case <-pending.done:
 		default:
-			// A peer exceeding the one-chunk window must not block the shared reader.
+			// A full per-request queue must not block the shared reader.
 			a.finishRequest(requestID)
 			go a.cancelRequest(requestID)
 		}

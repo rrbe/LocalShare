@@ -3,6 +3,28 @@ import Swifter
 @testable import LocalShare
 
 final class ShareRotationTests: XCTestCase {
+    func testSessionEditsPreserveVisitorsUntilCredentialsRotate() {
+        var session = ShareSession()
+        let server = FileServer(session: session)
+        let request = HttpRequest()
+        request.method = "GET"
+        request.path = "/ls/ping"
+        request.address = "127.0.0.1"
+        request.queryParams = [("t", session.token)]
+        XCTAssertEqual(server.handle(request).statusCode, 200)
+        let since = server.activeViewerInfos().first?.since
+        XCTAssertNotNil(since)
+
+        session.sharedText = "updated"
+        session.textInboxEnabled = true
+        server.apply(session)
+        XCTAssertEqual(server.activeViewerInfos().first?.since, since)
+        session.rotateCredentials(useAccessCode: true)
+        server.apply(session)
+        XCTAssertEqual(server.activeViewers(), 0)
+        XCTAssertEqual(server.handle(request).statusCode, 403)
+    }
+
     func testInFlightRequestsStayWithinAuthenticatedShare() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -14,8 +36,9 @@ final class ShareRotationTests: XCTestCase {
         try Data("old".utf8).write(to: oldFile)
         try Data("new".utf8).write(to: newFile)
         for upload in [false, true] {
-            let server = FileServer(share: upload ? .directory(oldRoot) : .file(oldFile), token: "old-token")
-            server.uploadEnabled = upload
+            var session = ShareSession(files: upload ? .directory(oldRoot) : .file(oldFile), token: "old-token")
+            session.setUploadAllowed(upload)
+            let server = FileServer(session: session)
             let request = HttpRequest()
             request.method = upload ? "POST" : "GET"
             request.path = upload ? "/" : "/old.txt"
@@ -29,8 +52,7 @@ final class ShareRotationTests: XCTestCase {
             // Rotate after authentication and before content routing, independent of socket timing.
             let response = server.handle(request) {
                 XCTAssertEqual(server.activeViewers(), 1)
-                server.token = "new-token"
-                server.share = upload ? .directory(newRoot) : .file(newFile)
+                server.apply(ShareSession(files: upload ? .directory(newRoot) : .file(newFile), token: "new-token"))
                 rotated = true
             }
             XCTAssertTrue(rotated)

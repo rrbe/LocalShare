@@ -142,7 +142,7 @@ struct TextScreen: View {
     @State private var draft = ""
     var body: some View {
         let lang = state.lang
-        let showQR = state.isRunning && (state.hasText || state.isReceivingText) && state.qrImage != nil
+        let image = state.qrImage
         ScreenFrame(t: t) {
             HStack(spacing: 10) {
                 IconButton(t: t, systemImage: "chevron.left", help: L.back(lang)) { state.goShare() }
@@ -153,15 +153,15 @@ struct TextScreen: View {
             }
         } content: {
             VStack(spacing: 16) {
-                if showQR {
-                    qrCard
+                if let image {
+                    qrCard(image)
                 } else if !state.hasNetwork {
                     noNetworkHint
                 } else {
                     Text(L.textIdleHint(lang)).font(.sans(12.5)).foregroundStyle(t.inkMute)
                         .multilineTextAlignment(.center)
                 }
-                if !showQR {
+                if image == nil {
                     if state.isRunning { ShareAccessMode(t: t) }
                     ShareAddressList(t: t)
                 }
@@ -217,7 +217,7 @@ struct TextScreen: View {
     }
 
     // 二维码恒指 /ls/text；说明随收发状态表达扫码后的动作。
-    private var qrCard: some View {
+    private func qrCard(_ image: NSImage) -> some View {
         let lang = state.lang
         let receiving = state.selectedShareAddress?.scope == .publicInternet ? state.remoteTextInboxEnabled : state.textInboxEnabled
         let caption = state.hasText
@@ -225,7 +225,7 @@ struct TextScreen: View {
             : L.scanCaptionSend(lang)
         return VStack(spacing: 0) {
             ShareAccessMode(t: t).padding(.bottom, 12)
-            QRCard(image: state.qrImage, size: 172, dimmed: !state.isRunning).padding(.top, 4)
+            QRCard(image: image, size: 172, dimmed: !state.isRunning).padding(.top, 4)
             Text(caption).font(.sans(13, .semibold)).foregroundStyle(t.ink).padding(.top, 14)
             ShareQRScope(t: t).padding(.top, 5)
             ShareAddressList(t: t).padding(.top, 14)

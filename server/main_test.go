@@ -194,7 +194,7 @@ func TestWebSocketRelayStreamsAgentResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	var ready wireMessage
-	if err := json.Unmarshal(payload, &ready); err != nil || ready.Type != "share.ready" {
+	if err := json.Unmarshal(payload, &ready); err != nil || ready.Type != "share.ready" || ready.ShareID != "local_1" {
 		t.Fatalf("invalid share response: %q", payload)
 	}
 	if !strings.HasPrefix(ready.ShareURL, server.URL+"/share/") {

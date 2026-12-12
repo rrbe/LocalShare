@@ -52,10 +52,10 @@ final class MediaDownloadTests: XCTestCase {
 
     func testVirtualRootIsolation() {
         let file = URL(fileURLWithPath: "/tmp/original.txt")
-        let share = FileServer.Share.multiple([.init(key: "renamed.txt", url: file, isDir: false)])
+        let share = Share.multiple([.init(key: "renamed.txt", url: file, isDir: false)])
         XCTAssertEqual(share.fileURL(for: "/renamed.txt"), file.resolvingSymlinksInPath())
         XCTAssertNil(share.fileURL(for: "/original.txt"))
         XCTAssertNil(share.fileURL(for: "/renamed.txt/child"))
-        XCTAssertNil(FileServer.Share.file(file).fileURL(for: "/other.txt"))
+        XCTAssertNil(Share.file(file).fileURL(for: "/other.txt"))
     }
 }

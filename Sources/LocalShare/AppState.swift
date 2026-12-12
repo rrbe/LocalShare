@@ -22,12 +22,30 @@ final class AppState: ObservableObject {
     static let wideWindowWidth: CGFloat = 900
     static let settingsWindowWidth: CGFloat = 780
 
-    @Published var sharedItems: [URL] = []   // 当前分享的项：0=空、1=单项、N=多选
-    @Published var sharedIsFile = false   // 仅单项有意义：true=单个文件，false=单个文件夹
-    @Published var sharedDetail: String?  // 人类可读元数据：文件→大小，文件夹/多选→项数
-    @Published var sharedText: String? { // 当前广播的一段文本（nil=未分享文本）；与 sharedItems 正交
-        didSet { restoreQRSelection() }
+    @Published private var session = ShareSession() {
+        didSet {
+            // 先一次性发布本地快照，只有凭证发生变化才重新发布远程链接。
+            server?.apply(serverSession)
+            if session.token != oldValue.token {
+                if !viewers.isEmpty { viewers = [] }
+                cachedQR = nil
+                if remoteAccessEnabled && isRunning && isServing {
+                    remoteAgent.updateLocalShare(baseURL: localShareBaseURL, token: token)
+                }
+            }
+            restoreQRSelection()
+        }
     }
+    var sharedItems: [URL] { session.selectedURLs }
+    var sharedIsFile: Bool { session.files.isFile }
+    var sharedText: String? { session.sharedText }
+    var permission: Permission { session.permission }
+    var token: String { session.token }
+    var accessCodeEnabled: Bool { session.accessCode != nil }
+    var textInboxEnabled: Bool { session.textInboxEnabled }
+    var remoteTextInboxEnabled: Bool { session.remoteTextInboxEnabled }
+    var tailscaleAccessEnabled: Bool { session.tailscaleAccessEnabled }
+    @Published private(set) var sharedDetail: String?
     @Published var textDraft = ""         // 文本编辑器草稿（重启回填、再次编辑用）；与 sharedText 解耦
     @Published private(set) var autoStopMinutes = ShareAutoStop.defaultMinutes // 0 = never
     @Published private(set) var customAutoStopMinutes = ShareAutoStop.defaultMinutes
@@ -41,13 +59,12 @@ final class AppState: ObservableObject {
         didSet { restoreQRSelection() }
     }
     @Published var lastError: String?
-    @Published var viewerCount = 0        // 最近 45s 内活跃的访客设备数（FileServer 在线感知）
-    @Published var viewers: [ViewerInfo] = []   // 在线访客明细（设备名 / 完整 IP），最近活跃在前
+    var viewerCount: Int { viewers.count }
+    @Published private(set) var viewers: [ViewerInfo] = []
     @Published var received: [URL] = []   // 本次分享期间访客上传的文件（新→旧，最多留 5 条）
     @Published var receivedTexts: [ReceivedText] = []   // 手机投递来的文本（收件箱，新→旧，最多 100 条挤旧）
     @Published var unreadReceived = 0     // 收件箱未读条数（角标）；用户查看/复制即清零
 
-    @Published var permission = Permission()        // read 常开；add 可切（仅单文件夹分享）；edit/del 未开放
     @Published var configuredPort: in_port_t = 8080 // 用户期望端口（设置页可改，持久化）
     @Published var recents: [RecentShare] = []      // 最近分享（持久化）
     @Published var screen: Screen = .share {       // 屏幕路由（默认落功能主页）
@@ -59,12 +76,7 @@ final class AppState: ObservableObject {
     @Published var langPref: LangPref = .system     // 语言：跟随系统 / 中文 / English（持久化）
     @Published var showRecents = true               // 主界面是否展示「最近分享」模块（持久化）
     @Published var persistText = false              // 「记住分享的文本」开关（默认关，持久化）
-    @Published var textInboxEnabled = false         // 「允许收文本」闸门（默认关，持久化；不限分享形态）
     @Published var persistReceivedText = false      // 「记住收到的文本」（默认关，持久化）
-    @Published var accessCodeEnabled = false        // 电脑间手输入口：网址 + 短码（默认关，持久化）
-    @Published var tailscaleAccessEnabled = false { // Tailscale 入站闸门（默认关，持久化）
-        didSet { restoreQRSelection() }
-    }
     @Published private(set) var tailscaleStatus: TailscaleStatus? {
         didSet { restoreQRSelection() }
     }
@@ -73,10 +85,10 @@ final class AppState: ObservableObject {
     @Published var remoteSettings = RemoteSettings()
     @Published var remoteEnrollmentKey = ""   // 仅用于首次配对；成功后不落盘
     @Published private(set) var remoteAccessEnabled = false {
-        didSet { restoreQRSelection() }
-    }
-    @Published private(set) var remoteTextInboxEnabled = false {
-        didSet { restoreQRSelection() }
+        didSet {
+            server?.apply(serverSession)
+            restoreQRSelection()
+        }
     }
     @Published private(set) var remoteStatus: RemoteAgent.Status = .disconnected
     @Published private(set) var remotePaired = false
@@ -88,10 +100,7 @@ final class AppState: ObservableObject {
     // GUI 进程仅构造一次，init 末尾自登记；AppDelegate 的 open 事件回调经它触达状态。
     static private(set) var shared: AppState?
 
-    // 分享访问令牌：随每次「分享」动作轮换（setShared / stop），不随 app 进程长存——
-    // 换分享或停止即作废旧链接、旧 cookie 与拍走的旧二维码，权限不跨分享延续。
-    @Published private(set) var token = Token.generate()
-    @Published private(set) var accessCode = AccessCode.generate()
+    private var cachedQR: (url: String, image: NSImage)?
     private var server: FileServer?
     private var viewerTimer: Timer?
     private let remoteAgent = RemoteAgent()
@@ -141,14 +150,13 @@ final class AppState: ObservableObject {
             } else if status == .disconnected, error != nil, self.remoteAccessEnabled {
                 // 注册或凭证失败是终止态，回到可再次连接的状态。
                 self.remoteAccessEnabled = false
-                self.applyRemotePolicy()
             }
         }
         remoteAgent.onShareURLChange = { [weak self] url in
             self?.remoteShareBaseURL = url
         }
-        accessCodeEnabled = UserDefaults.standard.bool(forKey: accessCodeEnabledKey)
-        tailscaleAccessEnabled = UserDefaults.standard.bool(forKey: tailscaleAccessEnabledKey)
+        if UserDefaults.standard.bool(forKey: accessCodeEnabledKey) { session.rotateCredentials(useAccessCode: true) }
+        session.tailscaleAccessEnabled = UserDefaults.standard.bool(forKey: tailscaleAccessEnabledKey)
         legacyBindSelectedOnly = UserDefaults.standard.bool(forKey: bindSelectedOnlyKey)
         // 旧版中两项互斥；若偏好因异常状态同时为真，沿用旧版启动时的迁移结果。
         if legacyBindSelectedOnly, tailscaleAccessEnabled {
@@ -169,7 +177,7 @@ final class AppState: ObservableObject {
             textDraft = t
         }
         // 收件箱闸门与（可选）持久化的收件箱内容。收件箱开着即便没分享任何内容也要自动起服务（见下）。
-        textInboxEnabled = UserDefaults.standard.bool(forKey: textInboxKey)   // 未写入默认 false
+        session.textInboxEnabled = UserDefaults.standard.bool(forKey: textInboxKey)   // 未写入默认 false
         persistReceivedText = UserDefaults.standard.bool(forKey: persistReceivedKey)
         if persistReceivedText { loadReceivedTexts() }
         loadRecents()
@@ -203,39 +211,27 @@ final class AppState: ObservableObject {
     var isReceivingText: Bool {
         textInboxEnabled || (remoteAccessEnabled && remoteShareBaseURL != nil && remoteTextInboxEnabled)
     }
-    var isServing: Bool { !isEmpty || isReceivingText || remoteTextInboxEnabled }
-    // 只收文本、没分享任何内容：二维码直指发送页 /ls/send，主界面出收件模式票据。
+    var isServing: Bool { !isEmpty || textInboxEnabled || remoteTextInboxEnabled }
+    // 只收文本时，二维码直指 /ls/text。
     var isReceiveOnly: Bool { isEmpty && isReceivingText }
     var sharedURL: URL? { sharedItems.first }   // 单项便利访问；UI 仅在单项时使用
     var currentSharePaths: Set<String> { Set(sharedItems.map(\.path)) }
 
     // MARK: - 派生 URL / 二维码
 
-    // 文件夹/多选模式 → 根地址；单文件模式 → 直链该文件（路径仅供浏览器显示文件名/扩展名）。
-    private func makeURL(base: String, authenticated: Bool = true) -> String {
-        let q = authenticated ? "?t=\(token)" : ""
-        let root = base.hasSuffix("/") ? String(base.dropLast()) : base
-        // 传递文本（收/发合一）：二维码恒指 /ls/text——这一页既显示电脑共享的文本（可读可复制），
-        // 又在「允许手机发回来」开着时挂出发送框；只收文本时它退化成纯发送页。文件与文本共存时，
-        // 文本页同样使用这个入口，文件页则继续指向分享根目录。
-        if screen == .text || isTextOnly || isReceiveOnly { return "\(root)/ls/text\(q)" }
-        // 单文件直链该文件（文本与文件共存时走虚拟根，不直链，故附带 !hasText）。
-        if sharedIsFile, !hasText, let name = sharedItems.first?.lastPathComponent,
-           let enc = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) {
-            return "\(root)/\(enc)\(q)"
-        }
-        return "\(root)/\(q)"
+    var shareAddresses: [ShareAddress] {
+        guard isRunning, port != 0 else { return [] }
+        return ShareAddressResolver.addresses(
+            session: session, textPage: screen == .text, port: port,
+            localIP: selectedInterface?.ip, hostname: NetworkInfo.localHostName(),
+            relay: remoteAccessEnabled ? remoteShareBaseURL : nil, tailscale: tailscaleStatus)
     }
 
-    var remoteURL: String? {
-        guard remoteAccessEnabled, isRunning, let base = remoteShareBaseURL else { return nil }
-        // 文件可以继续远程分享；尚未分享文本且远程接收关闭时，文本页使用局域网入口。
-        guard screen != .text || hasText || remoteTextInboxEnabled else { return nil }
-        return makeURL(base: base, authenticated: false)
-    }
+    var remoteURL: String? { shareAddresses.first { $0.kind == .publicRelay }?.url }
 
     var selectedShareAddress: ShareAddress? {
-        shareAddresses.first { $0.kind == selectedAddressKind } ?? shareAddresses.first
+        let addresses = shareAddresses
+        return addresses.first { $0.kind == selectedAddressKind } ?? addresses.first
     }
 
     var primaryURL: String? {
@@ -249,38 +245,15 @@ final class AppState: ObservableObject {
     }
 
     var presentedAccessCode: String? {
-        isRunning && accessCodeEnabled ? accessCode : nil
+        isRunning ? session.accessCode : nil
     }
 
     var qrImage: NSImage? {
         guard let primaryURL else { return nil }
-        return QRCode.image(for: primaryURL)
-    }
-
-    // 三种网络同时列出；启用网络不改变用户选中的二维码入口。
-    var shareAddresses: [ShareAddress] {
-        guard isRunning, port != 0 else { return [] }
-        var result: [ShareAddress] = []
-        if let host = selectedInterface?.ip {
-            result.append(ShareAddress(kind: .localIP, scope: .localNetwork,
-                                       url: makePresentedURL(host: host), qrURL: makeURL(host: host)))
-        }
-        if selectedInterface != nil, let hostname = NetworkInfo.localHostName() {
-            result.append(ShareAddress(kind: .localHostname, scope: .localNetwork,
-                                       url: makePresentedURL(host: hostname), qrURL: makeURL(host: hostname)))
-        }
-        if let remoteURL {
-            result.append(ShareAddress(kind: .publicRelay, scope: .publicInternet, url: remoteURL))
-        }
-        if tailscaleAccessEnabled, let status = tailscaleStatus {
-            if let dnsName = status.dnsName {
-                result.append(ShareAddress(kind: .tailscaleMagicDNS, scope: .tailscale,
-                                           url: makePresentedURL(host: dnsName), qrURL: makeURL(host: dnsName)))
-            }
-            result.append(ShareAddress(kind: .tailscaleIP, scope: .tailscale,
-                                       url: makePresentedURL(host: status.ipv4), qrURL: makeURL(host: status.ipv4)))
-        }
-        return result
+        if let cachedQR, cachedQR.url == primaryURL { return cachedQR.image }
+        guard let image = QRCode.image(for: primaryURL) else { return nil }
+        cachedQR = (primaryURL, image)
+        return image
     }
 
     func selectShareAddress(_ kind: ShareAddress.Kind) {
@@ -289,17 +262,8 @@ final class AppState: ObservableObject {
     }
 
     private func restoreQRSelection() {
-        guard !shareAddresses.contains(where: { $0.kind == selectedAddressKind }) else { return }
-        let kind = shareAddresses.first?.kind ?? .localIP
+        let kind = selectedShareAddress?.kind ?? .localIP
         if kind != selectedAddressKind { selectedAddressKind = kind }
-    }
-
-    private func makePresentedURL(host: String) -> String {
-        accessCodeEnabled ? "http://\(host):\(port)" : makeURL(host: host)
-    }
-
-    private func makeURL(host: String) -> String {
-        makeURL(base: "http://\(host):\(port)")
     }
 
     var hasNetwork: Bool { !interfaces.isEmpty || (tailscaleAccessEnabled && tailscaleStatus != nil) }
@@ -345,7 +309,6 @@ final class AppState: ObservableObject {
         }
         remoteAccessEnabled = true
         remoteError = nil
-        applyRemotePolicy()
         remoteAgent.connect(serverURL: serverURL, enrollmentKey: enrollmentKey,
                             localBaseURL: localShareBaseURL, localToken: token,
                             deviceName: Host.current().localizedName ?? "Mac", lang: lang,
@@ -372,15 +335,11 @@ final class AppState: ObservableObject {
     func disconnectRemote() {
         remoteAgent.disconnect()
         remoteAccessEnabled = false
-        remoteShareBaseURL = nil
         remotePaired = remoteAgent.isPaired(for: remoteSettings.serverURL)
-        applyRemotePolicy()
     }
 
     func forgetRemoteDevice() {
         remoteAccessEnabled = false
-        remoteShareBaseURL = nil
-        applyRemotePolicy()
         do {
             try remoteAgent.forgetDevice(for: remoteSettings.serverURL)
             remotePaired = false
@@ -401,16 +360,15 @@ final class AppState: ObservableObject {
         URL(string: "http://\(agentLocalAddress):\(port)")!
     }
 
-    private func applyRemotePolicy() {
-        server?.remoteTextInboxEnabled = remoteAccessEnabled && remoteTextInboxEnabled
-        server?.uploadEnabled = permission.add && canToggleUpload
-        server?.textInboxEnabled = textInboxEnabled
-        server?.sharedText = hasText ? sharedText : nil
+    // 断开中继后保留本次的接收选择，实际远程权限随连接开关关闭。
+    private var serverSession: ShareSession {
+        var snapshot = session
+        snapshot.remoteTextInboxEnabled = remoteAccessEnabled && remoteTextInboxEnabled
+        return snapshot
     }
 
     func setRemoteTextInboxEnabled(_ enabled: Bool) {
-        remoteTextInboxEnabled = enabled
-        server?.remoteTextInboxEnabled = remoteAccessEnabled && enabled
+        session.remoteTextInboxEnabled = enabled
         remoteAgent.updateReceivingText(enabled)
         if isServing && !isRunning { start() }
         else if !isServing { stop() }
@@ -469,32 +427,13 @@ final class AppState: ObservableObject {
 
     func setShared(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        rotateCredentials()   // 换分享即换钥匙：上一次分享的链接/cookie/二维码全部作废
-        sharedItems = urls
-        updateSharedIsFile()
+        session.replaceFiles(urls)
+        received = []
         describeShared()
-        resetUpload()   // 换分享内容即回到只读（安全默认），收件提示一并清空
         recordRecent()
         screen = .file   // 进文件票据二级页（带返回）；冷启动不恢复，故只需记入最近分享
-        if isRunning {
-            pushToServer()   // 运行中不重启（端口不变）
-            resetAutoStop()
-        }
+        if isRunning { resetAutoStop() }
         else { start() }
-    }
-
-    // 运行中把当前分享态推给 server（不重启、端口不变）。顺序不变式：先写 token 再推内容(sharedText / share)
-    // ——换分享(setShared)时新钥匙必须先于新内容落地，杜绝旧 token 读到新分享的瞬间窗口（见 CLAUDE.md 线程模型）。
-    // setShared（换钥匙）与 setSharedText（不换钥匙，仅会话内更新文本）共用此推送，故恒按此序写。
-    private func pushToServer() {
-        server?.setCredentials(token: token, accessCode: accessCodeEnabled ? accessCode : nil)
-        server?.tailscaleAccessEnabled = tailscaleAccessEnabled
-        server?.sharedText = hasText ? sharedText : nil
-        server?.share = currentShare
-        applyRemotePolicy()
-        if remoteAccessEnabled, isRunning {
-            remoteAgent.updateLocalShare(baseURL: localShareBaseURL, token: token)
-        }
     }
 
     // 分享 / 更新一段文本（Mac→手机）。token 的「会话」维度与分享文件一致：只在会话边界轮换
@@ -505,9 +444,8 @@ final class AppState: ObservableObject {
     func setSharedText(_ raw: String?) {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines)
         let newText: String? = (trimmed?.isEmpty ?? true) ? nil : trimmed
-        sharedText = newText
+        session.sharedText = newText
         textDraft = newText ?? ""
-        describeShared()
         // 持久化：仅「记住分享的文本」开启且确有文本时写盘；撤下文本（newText==nil）或未开持久化一律抹掉——
         // 即「撤下即清」，杜绝用户明确撤下后磁盘仍残留旧口令、下次启动又被回填进编辑器。
         if persistText, let newText { UserDefaults.standard.set(newText, forKey: sharedTextKey) }
@@ -519,59 +457,29 @@ final class AppState: ObservableObject {
         if sharedItems.isEmpty && (hasText || isReceivingText) { screen = .text }
         if isRunning {
             if isEmpty && !isReceivingText { stop() }   // 撤下文本、无文件、也没开接收 → 拆服务回初始
-            else { pushToServer() }
         } else if isServing {
             start()
         }
     }
 
-    // 仅单项时判定文件/文件夹；多选时 sharedIsFile 无意义、置 false。
-    private func updateSharedIsFile() {
-        guard sharedItems.count == 1 else { sharedIsFile = false; return }
-        var isDir: ObjCBool = false
-        FileManager.default.fileExists(atPath: sharedItems[0].path, isDirectory: &isDir)
-        sharedIsFile = !isDir.boolValue
-    }
-
-    // 计算分享对象元数据：单文件→格式化大小；文件夹→顶层可见项数；多选→项数（口径同列表页）。
     private func describeShared() {
-        guard let first = sharedItems.first else { sharedDetail = nil; return }
-        if isMultiple {
+        switch session.files {
+        case .multiple:
             sharedDetail = LStr.itemCount(sharedItems.count, lang)
-        } else if sharedIsFile {
-            let bytes = (try? first.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        case .file(let file):
+            let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             sharedDetail = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-        } else {
-            let entries = (try? FileManager.default.contentsOfDirectory(
-                at: first, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-            sharedDetail = LStr.itemCount(entries.count, lang)
-        }
-    }
-
-    // 单文件附带文本时展示虚拟根；文件夹保持原路径，文本更新不改变已有文件链接。
-    private var currentShare: FileServer.Share {
-        if hasText && sharedIsFile { return .multiple(FileServer.Share.makeItems(sharedItems)) }
-        switch sharedItems.count {
-        case 0:  return .multiple([])   // 只收文本（无任何分享内容）：空虚拟根，服务靠 /ls/send + /ls/text
-        case 1:  return sharedIsFile ? .file(sharedItems[0]) : .directory(sharedItems[0])
-        default: return .multiple(FileServer.Share.makeItems(sharedItems))
+        case .directory:
+            sharedDetail = nil  // 顶层项数在后台统计，再一起更新票据和历史。
         }
     }
 
     // MARK: - 访客上传
 
-    // 仅「单个文件夹」分享有上传落点；单文件/多选时设置页开关置灰。
-    var canToggleUpload: Bool { sharedItems.count == 1 && !sharedIsFile }
+    var canToggleUpload: Bool { session.files.isDirectory }
 
     func setUploadAllowed(_ on: Bool) {
-        permission.add = on && canToggleUpload
-        applyRemotePolicy()
-    }
-
-    private func resetUpload() {
-        permission.add = false
-        server?.uploadEnabled = false
-        received = []
+        session.setUploadAllowed(on)
     }
 
     // 收到访客上传（FileServer 回调已 hop 回主线程）。同名（覆盖前缀去重）不重复插入。
@@ -596,26 +504,18 @@ final class AppState: ObservableObject {
     // 不重启（运行中只切 server 标志，发送表单随之显隐、已发链接继续有效）。关：若再无其它分享则停服务。
     func setTextInboxEnabled(_ on: Bool) {
         guard on != textInboxEnabled else { return }
-        textInboxEnabled = on
+        session.textInboxEnabled = on
         UserDefaults.standard.set(on, forKey: textInboxKey)
-        if isRunning {
-            if isServing { applyRemotePolicy() }              // 仍有理由服务：原地切标志
-            else { stop() }                                  // 关掉且无其它分享 → 拆服务，回到空状态
-        } else if isServing {
-            start()                                          // 从空状态开启 → 起服务（只收模式）
-        }
+        if isRunning && !isServing { stop() }
+        else if !isRunning && isServing { start() }
     }
 
     // 停止传递文本：一步彻底结束——撤下文本、关收件箱、停服务、回功能选择页。
     // 区别于编辑器里的「撤回」（只撤文本、保留接收）；这是文本场景对齐文件票据「停止」的总开关。
     func stopTextTransfer() {
-        sharedText = nil
+        if textInboxEnabled { UserDefaults.standard.set(false, forKey: textInboxKey) }
+        session.stopTextTransfer()
         textDraft = ""
-        remoteTextInboxEnabled = false
-        if textInboxEnabled {
-            textInboxEnabled = false
-            UserDefaults.standard.set(false, forKey: textInboxKey)
-        }
         UserDefaults.standard.removeObject(forKey: sharedTextKey)   // 撤下即清，不在磁盘残留口令
         stop()            // 停服务：端口归零、token 轮换作废所有旧链接/cookie/二维码
         screen = .share   // 回功能主页（此时无任何分享 → HomeScreen）
@@ -677,13 +577,7 @@ final class AppState: ObservableObject {
         guard isServing else { return }
         let wasRunning = isRunning
         refreshNetwork()
-        let fs = FileServer(share: currentShare, token: token)
-        fs.accessCode = accessCodeEnabled ? accessCode : nil
-        fs.tailscaleAccessEnabled = tailscaleAccessEnabled
-        fs.sharedText = hasText ? sharedText : nil
-        fs.remoteTextInboxEnabled = remoteAccessEnabled && remoteTextInboxEnabled
-        fs.uploadEnabled = permission.add && canToggleUpload
-        fs.textInboxEnabled = textInboxEnabled
+        let fs = FileServer(session: serverSession)
         fs.onUpload = { [weak self] url in   // socket 线程 → 主线程
             Task { @MainActor [weak self] in self?.recordReceived(url) }
         }
@@ -734,18 +628,20 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        stopServer()
+        session.rotateCredentials()
+    }
+
+    private func stopServer() {
         disconnectRemote()
         shareAutoStop.cancel()
         autoStopAt = nil
         viewerTimer?.invalidate()
         viewerTimer = nil
-        viewerCount = 0
-        viewers = []
         server?.stop()
         server = nil
         isRunning = false
         port = 0
-        rotateCredentials()   // 停止即撕毁已发出的链接；「重新广播」发的是新钥匙
     }
 
     // 轮询活跃访客数（activeViewers 锁内取快照，保持 server → state → view 的单向数据流）。
@@ -755,8 +651,7 @@ final class AppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning else { return }
                 let infos = self.server?.activeViewerInfos() ?? []
-                self.viewers = infos
-                self.viewerCount = infos.count
+                if self.viewers != infos { self.viewers = infos }
             }
         }
     }
@@ -766,19 +661,16 @@ final class AppState: ObservableObject {
     // 清除当前分享：清空选择。收件箱关 → 停服务回到空状态（初始拖拽屏）；收件箱开 → 不停服务、转入
     // 「只收文本」模式（换钥匙作废旧分享链接、QR 改指 /ls/text）。历史里仍保留该条，可一键重新分享。
     func clearShare() {
-        sharedItems = []
-        sharedIsFile = false
+        session.clearContent()
         sharedDetail = nil
-        sharedText = nil   // 撤下当前广播的文本
         textDraft = ""     // 「清除」是彻底复位：连草稿一起清，不在内存里留着上次文本
-        resetUpload()
+        received = []
         UserDefaults.standard.removeObject(forKey: sharedTextKey)   // 不在磁盘上残留文本（同「撤下即清」）
         screen = .share
         if isServing {
-            rotateCredentials()   // 旧分享链接/cookie/二维码作废
-            if isRunning { pushToServer() } else { start() }
+            if !isRunning { start() }
         } else {
-            stop()
+            stopServer()
         }
     }
 
@@ -821,10 +713,8 @@ final class AppState: ObservableObject {
     // 换到的旧 Cookie，也避免打开后仍有上一模式分发的链接继续存活。
     func setAccessCodeEnabled(_ on: Bool) {
         guard on != accessCodeEnabled else { return }
-        accessCodeEnabled = on
+        session.rotateCredentials(useAccessCode: on)
         UserDefaults.standard.set(on, forKey: accessCodeEnabledKey)
-        rotateCredentials()
-        if isRunning { pushToServer() }
     }
 
     // Tailscale 是另一块网络，由 FileServer 的 100.64/10 入站闸门决定是否放行。旧版的单网卡
@@ -832,20 +722,14 @@ final class AppState: ObservableObject {
     func setTailscaleAccessEnabled(_ on: Bool) {
         guard on != tailscaleAccessEnabled else { return }
         let needsRebind = on && legacyBindSelectedOnly
-        tailscaleAccessEnabled = on
+        session.tailscaleAccessEnabled = on
         UserDefaults.standard.set(on, forKey: tailscaleAccessEnabledKey)
         if needsRebind {
             legacyBindSelectedOnly = false
             UserDefaults.standard.set(false, forKey: bindSelectedOnlyKey)
         }
         if isRunning, needsRebind { rebindServer() }
-        else { server?.tailscaleAccessEnabled = on }
         if on { refreshNetwork() }
-    }
-
-    private func rotateCredentials() {
-        token = Token.generate()
-        accessCode = AccessCode.generate()
     }
 
     // MARK: - 最近分享 / 历史
@@ -867,6 +751,24 @@ final class AppState: ObservableObject {
         recents.insert(entry, at: 0)
         if recents.count > 12 { recents = Array(recents.prefix(12)) }
         saveRecents()
+        if case .directory(let directory) = session.files {
+            Task.detached(priority: .utility) { [weak self] in
+                let entries = try? FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+                await self?.updateDirectoryCount(entries?.count ?? 0, for: entry)
+            }
+        }
+    }
+
+    private func updateDirectoryCount(_ count: Int, for entry: RecentShare) {
+        let detail = LStr.itemCount(count, lang)
+        // 重新选择同一目录后，以新一次统计为准。删除历史不影响当前票据。
+        if let index = recents.firstIndex(where: { $0.paths == entry.paths }) {
+            guard recents[index].date == entry.date else { return }
+            recents[index].detail = detail
+            saveRecents()
+        }
+        if isCurrentShare(entry) { sharedDetail = detail }
     }
 
     // 重新分享某条历史：等价于重新选中它。文本条目直接重新广播该段文本；

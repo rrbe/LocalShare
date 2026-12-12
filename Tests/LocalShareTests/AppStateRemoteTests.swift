@@ -5,6 +5,25 @@ import Swifter
 @testable import LocalShare
 
 final class AppStateRemoteTests: XCTestCase {
+    func testTextAddressesFollowEachNetworksReceivePermission() {
+        var session = ShareSession(files: .file(URL(fileURLWithPath: "/demo.txt")))
+        session.tailscaleAccessEnabled = true
+        func addresses() -> [ShareAddress] {
+            ShareAddressResolver.addresses(session: session, textPage: true, port: 8080,
+                localIP: "1.2.3.4", hostname: nil, relay: "https://share.example.com/share/demo/",
+                tailscale: TailscaleStatus(ipv4: "100.64.0.1", dnsName: nil))
+        }
+        XCTAssertTrue(addresses().isEmpty)
+        session.remoteTextInboxEnabled = true
+        XCTAssertEqual(addresses().map(\.qrURL), ["https://share.example.com/share/demo/ls/text"])
+        session.remoteTextInboxEnabled = false
+        session.textInboxEnabled = true
+        XCTAssertEqual(addresses().map(\.kind), [.localIP, .tailscaleIP])
+        session.textInboxEnabled = false
+        session.sharedText = "demo"
+        XCTAssertEqual(addresses().map(\.kind), [.localIP, .publicRelay, .tailscaleIP])
+    }
+
     @MainActor func testAccessCodeAddressesKeepAuthenticatedQRCodes() async throws {
         let preferences = Preferences()
         defer { preferences.restore() }
@@ -19,6 +38,9 @@ final class AppStateRemoteTests: XCTestCase {
         XCTAssertEqual(address.qrURL, "http://192.168.1.2:\(state.port)/ls/text?t=\(state.token)")
         XCTAssertEqual(state.primaryURL, address.qrURL)
         XCTAssertEqual(state.presentedURL, address.url)
+        let qr = try XCTUnwrap(state.qrImage)
+        state.setSharedText("updated")
+        XCTAssertTrue(state.qrImage === qr)
 
         if let hostname = state.shareAddresses.first(where: { $0.kind == .localHostname }) {
             state.selectShareAddress(.localHostname)
@@ -197,6 +219,48 @@ final class AppStateRemoteTests: XCTestCase {
         XCTAssertEqual(afterDisconnect.status, 200)
     }
 
+    @MainActor func testDirectoryCountSurvivesDeletingItsHistoryEntry() async throws {
+        let preferences = Preferences()
+        defer { preferences.restore() }
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = AppState()
+        defer { state.stop() }
+        state.setShared([root])
+        state.deleteRecent(try XCTUnwrap(state.recents.first))
+
+        let counted = expectation(description: "current directory count")
+        let subscription = state.$sharedDetail.compactMap { $0 }.first().sink { _ in counted.fulfill() }
+        defer { subscription.cancel() }
+        await fulfillment(of: [counted], timeout: 2)
+        XCTAssertEqual(state.sharedDetail, LStr.itemCount(1, state.lang))
+        XCTAssertTrue(state.recents.isEmpty)
+    }
+
+    @MainActor func testEditingTextPreservesVirtualPaths() async throws {
+        let preferences = Preferences()
+        defer { preferences.restore() }
+        let first = try makeRoot(), second = try makeRoot()
+        defer {
+            try? FileManager.default.removeItem(at: first)
+            try? FileManager.default.removeItem(at: second)
+        }
+        let a = first.appendingPathComponent("a.txt"), b = second.appendingPathComponent("a.txt")
+        let state = AppState()
+        defer { state.stop() }
+        state.setShared([a, b])
+        let token = state.token
+        let initial = try await request(state, path: "/a-2.txt")
+        XCTAssertEqual(initial.status, 200)
+        try FileManager.default.removeItem(at: a)
+        state.setSharedText("updated")
+        XCTAssertEqual(state.token, token)
+        let missing = try await request(state, path: "/a.txt")
+        let retained = try await request(state, path: "/a-2.txt")
+        XCTAssertEqual(missing.status, 404)
+        XCTAssertEqual(retained.status, 200)
+    }
+
     @MainActor func testShareReplacementClearAndStopRotateAccess() async throws {
         let preferences = Preferences()
         defer { preferences.restore() }
@@ -323,6 +387,8 @@ final class AppStateRemoteTests: XCTestCase {
         state.clearShare()
         let inbox = try await publishedURL(state, differentFrom: second)
         XCTAssertTrue(inbox.hasSuffix("/ls/text"))
+        XCTAssertEqual(state.primaryURL, inbox)
+        XCTAssertEqual(state.shareAddresses.map(\.kind), [.publicRelay])
         XCTAssertTrue(state.isReceiveOnly)
         XCTAssertFalse(state.textInboxEnabled)
         XCTAssertNotEqual(state.token, beforeClear)
