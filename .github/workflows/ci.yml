@@ -44,7 +44,7 @@ jobs:
           go vet ./...
 
   smoke:
-    runs-on: macos-latest # 与 release 同款 runner，自带 Xcode / Swift 工具链与 Node
+    runs-on: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'local-mac' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
